@@ -25,26 +25,40 @@ class MediaGallerySaver(private val context: Context) {
         onProgress: (current: Int, total: Int, name: String) -> Unit
     ): Result<Int> = withContext(Dispatchers.IO) {
         var savedCount = 0
+        var lastError: String? = null
         try {
             val total = post.mediaList.size
             post.mediaList.forEachIndexed { index, media ->
                 val isVideo = media.type == MediaType.VIDEO
                 val ext = if (isVideo) "mp4" else "jpg"
                 val mimeType = if (isVideo) "video/mp4" else "image/jpeg"
-                val safeAuthor = post.author.replace(Regex("[^a-zA-Z0-9_]"), "_").take(15)
+                val safeAuthor = post.author.replace(Regex("[^a-zA-Z0-9_]"), "_").take(15).ifBlank { "post" }
                 val fileName = "PostPacker_${safeAuthor}_${System.currentTimeMillis()}_${index + 1}.$ext"
 
                 onProgress(index + 1, total, "正在儲存至相簿 (${index + 1}/$total)")
 
                 val uri = insertMediaEntry(fileName, mimeType, isVideo)
                 if (uri != null) {
-                    val downloaded = downloadToUri(media.url, uri)
-                    if (downloaded) {
+                    val result = downloadToUri(media.url, uri)
+                    if (result.isSuccess) {
+                        markMediaReady(uri)
                         savedCount++
+                    } else {
+                        lastError = result.exceptionOrNull()?.message
+                        // Clean up empty pending entry on failure
+                        try {
+                            context.contentResolver.delete(uri, null, null)
+                        } catch (_: Exception) {}
                     }
+                } else {
+                    lastError = "無法在相簿建立檔案項目"
                 }
             }
-            Result.success(savedCount)
+            if (savedCount > 0) {
+                Result.success(savedCount)
+            } else {
+                Result.failure(Exception(lastError ?: "所有媒體下載失敗，請確認網路連線或重新解析貼文"))
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -76,17 +90,19 @@ class MediaGallerySaver(private val context: Context) {
             }
         }
 
-        val uri = resolver.insert(collectionUri, contentValues)
-
-        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            contentValues.clear()
-            contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, contentValues, null, null)
-        }
-        return uri
+        return resolver.insert(collectionUri, contentValues)
     }
 
-    private fun downloadToUri(url: String, uri: Uri): Boolean {
+    private fun markMediaReady(uri: Uri) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            context.contentResolver.update(uri, contentValues, null, null)
+        }
+    }
+
+    private fun downloadToUri(url: String, uri: Uri): Result<Long> {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -99,20 +115,28 @@ class MediaGallerySaver(private val context: Context) {
 
         return try {
             client.newCall(reqBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful) return false
-                val inStream: InputStream? = response.body?.byteStream()
-                val outStream: OutputStream? = context.contentResolver.openOutputStream(uri)
-                if (inStream != null && outStream != null) {
-                    inStream.use { input ->
-                        outStream.use { output ->
-                            input.copyTo(output)
-                        }
+                if (!response.isSuccessful) {
+                    return Result.failure(Exception("下載失敗 (HTTP ${response.code})"))
+                }
+                val inStream: InputStream = response.body?.byteStream()
+                    ?: return Result.failure(Exception("伺服器回傳空白內容"))
+                val outStream: OutputStream = context.contentResolver.openOutputStream(uri)
+                    ?: return Result.failure(Exception("無法開啟相簿檔案寫入串流"))
+                val bytesCopied = inStream.use { input ->
+                    outStream.use { output ->
+                        val copied = input.copyTo(output)
+                        output.flush()
+                        copied
                     }
-                    true
-                } else false
+                }
+                if (bytesCopied > 0L) {
+                    Result.success(bytesCopied)
+                } else {
+                    Result.failure(Exception("下載的檔案大小為 0"))
+                }
             }
         } catch (e: Exception) {
-            false
+            Result.failure(e)
         }
     }
 }
