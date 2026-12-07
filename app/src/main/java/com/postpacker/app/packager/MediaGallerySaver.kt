@@ -33,7 +33,7 @@ class MediaGallerySaver(private val context: Context) {
         try {
             val total = post.mediaList.size
             post.mediaList.forEachIndexed { index, media ->
-                onProgress(index + 1, total, "正在儲存至相簿與下載資料夾 (${index + 1}/$total)")
+                onProgress(index + 1, total, "正在儲存至 Download/PostPacker (${index + 1}/$total)")
                 val result = saveOneMediaInternal(post, media, index)
                 if (result.isSuccess) {
                     savedCount++
@@ -80,52 +80,19 @@ class MediaGallerySaver(private val context: Context) {
                 return Result.failure(downloadResult.exceptionOrNull() ?: Exception("下載失敗"))
             }
 
-            // 1. Save to Gallery (Pictures/PostPacker or Movies/PostPacker)
-            val gallerySaved = writeFileToGallery(tempFile, fileName, mimeType, isVideo)
-
-            // 2. Also save a copy to Download/PostPacker/Pictures or Download/PostPacker/Movies
+            // Save only to Download/PostPacker/Pictures or Download/PostPacker/Movies
             val downloadSaved = writeFileToPublicDownloads(tempFile, fileName, mimeType, isVideo)
 
-            if (gallerySaved || downloadSaved) {
+            if (downloadSaved) {
                 Result.success(fileName)
             } else {
-                Result.failure(Exception("無法寫入媒體檔案至儲存空間"))
+                Result.failure(Exception("無法寫入媒體檔案至 Download/PostPacker"))
             }
         } finally {
             if (tempFile.exists()) {
                 tempFile.delete()
             }
         }
-    }
-
-    private fun writeFileToGallery(sourceFile: File, fileName: String, mimeType: String, isVideo: Boolean): Boolean {
-        val resolver = context.contentResolver
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val subDir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "$subDir/PostPacker")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-        }
-
-        val collectionUri = if (isVideo) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            }
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            }
-        }
-
-        val uri = resolver.insert(collectionUri, contentValues) ?: return false
-        return copyFileToMediaStoreUri(sourceFile, uri)
     }
 
     private fun writeFileToPublicDownloads(sourceFile: File, fileName: String, mimeType: String, isVideo: Boolean): Boolean {

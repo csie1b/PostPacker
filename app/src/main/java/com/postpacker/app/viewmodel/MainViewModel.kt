@@ -193,9 +193,9 @@ class MainViewModel : ViewModel() {
 
             _isPackaging.value = false
             result.onSuccess { count ->
-                _toastEvent.emit("🎉 已儲存 $count 個媒體至相簿與 Download/PostPacker")
+                _toastEvent.emit("🎉 已儲存 $count 個媒體至 Download/PostPacker")
             }.onFailure { err ->
-                _toastEvent.emit("❌ 儲存相簿失敗: ${err.message}")
+                _toastEvent.emit("❌ 儲存失敗: ${err.message}")
             }
         }
     }
@@ -216,7 +216,7 @@ class MainViewModel : ViewModel() {
             _isPackaging.value = false
             result.onSuccess {
                 val folderHint = if (isVideo) "Movies" else "Pictures"
-                _toastEvent.emit("🎉 已下載第 ${index + 1} 個${label}至相簿與 Download/PostPacker/$folderHint")
+                _toastEvent.emit("🎉 已下載第 ${index + 1} 個${label}至 Download/PostPacker/$folderHint")
             }.onFailure { err ->
                 _toastEvent.emit("❌ 下載失敗: ${err.message}")
             }
