@@ -56,6 +56,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.postpacker.app.model.Platform
 import com.postpacker.app.model.PostData
+import com.postpacker.app.model.PostMedia
 import com.postpacker.app.ui.theme.FacebookBlue
 import com.postpacker.app.ui.theme.InstagramOrange
 import com.postpacker.app.ui.theme.InstagramPurple
@@ -69,6 +70,7 @@ fun PostPreviewCard(
     lastZipFile: File?,
     onPackageZip: () -> Unit,
     onSaveToGallery: () -> Unit,
+    onDownloadSingleMedia: (index: Int, media: PostMedia) -> Unit,
     onCopyCaption: () -> Unit,
     onShareToAi: () -> Unit,
     onShareZip: (File) -> Unit,
@@ -144,7 +146,10 @@ fun PostPreviewCard(
 
             // Media Carousel
             if (post.mediaList.isNotEmpty()) {
-                MediaCarousel(mediaList = post.mediaList)
+                MediaCarousel(
+                    mediaList = post.mediaList,
+                    onDownloadSingle = onDownloadSingleMedia
+                )
                 Spacer(modifier = Modifier.height(14.dp))
             }
 

@@ -266,6 +266,9 @@ fun HomeScreen(
                     lastZipFile = lastZipFile,
                     onPackageZip = { viewModel.packageToZip(context) },
                     onSaveToGallery = { viewModel.saveToGallery(context) },
+                    onDownloadSingleMedia = { index, media ->
+                        viewModel.saveSingleMediaToGallery(context, index, media)
+                    },
                     onCopyCaption = { viewModel.copyCaption(context) },
                     onShareToAi = { viewModel.sharePostToAi(context) },
                     onShareZip = { file -> viewModel.shareZipFile(context, file) }

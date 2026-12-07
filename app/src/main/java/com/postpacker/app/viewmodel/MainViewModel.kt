@@ -12,9 +12,11 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.postpacker.app.extractor.CookieHelper
 import com.postpacker.app.extractor.PostExtractorFacade
+import com.postpacker.app.model.MediaType
 import com.postpacker.app.model.PackagedArchive
 import com.postpacker.app.model.Platform
 import com.postpacker.app.model.PostData
+import com.postpacker.app.model.PostMedia
 import com.postpacker.app.packager.MediaGallerySaver
 import com.postpacker.app.packager.ZipPackager
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -191,9 +193,32 @@ class MainViewModel : ViewModel() {
 
             _isPackaging.value = false
             result.onSuccess { count ->
-                _toastEvent.emit("🎉 已成功儲存 $count 個媒體至手機相簿 (Pictures/PostPacker)")
+                _toastEvent.emit("🎉 已儲存 $count 個媒體至相簿與 Download/PostPacker")
             }.onFailure { err ->
                 _toastEvent.emit("❌ 儲存相簿失敗: ${err.message}")
+            }
+        }
+    }
+
+    fun saveSingleMediaToGallery(context: Context, index: Int, media: PostMedia) {
+        val post = _currentPost.value ?: return
+        viewModelScope.launch {
+            _isPackaging.value = true
+            val isVideo = media.type == MediaType.VIDEO
+            val label = if (isVideo) "影片" else "照片"
+            _packageProgressText.value = "正在下載第 ${index + 1} 個$label..."
+
+            val saver = MediaGallerySaver(context.applicationContext)
+            val result = saver.saveSingleMedia(post, media, index) { step ->
+                _packageProgressText.value = step
+            }
+
+            _isPackaging.value = false
+            result.onSuccess {
+                val folderHint = if (isVideo) "Movies" else "Pictures"
+                _toastEvent.emit("🎉 已下載第 ${index + 1} 個$label至相簿與 Download/PostPacker/$folderHint")
+            }.onFailure { err ->
+                _toastEvent.emit("❌ 下載失敗: ${err.message}")
             }
         }
     }
