@@ -206,7 +206,7 @@ class MainViewModel : ViewModel() {
             _isPackaging.value = true
             val isVideo = media.type == MediaType.VIDEO
             val label = if (isVideo) "影片" else "照片"
-            _packageProgressText.value = "正在下載第 ${index + 1} 個$label..."
+            _packageProgressText.value = "正在下載第 ${index + 1} 個${label}..."
 
             val saver = MediaGallerySaver(context.applicationContext)
             val result = saver.saveSingleMedia(post, media, index) { step ->
@@ -216,7 +216,7 @@ class MainViewModel : ViewModel() {
             _isPackaging.value = false
             result.onSuccess {
                 val folderHint = if (isVideo) "Movies" else "Pictures"
-                _toastEvent.emit("🎉 已下載第 ${index + 1} 個$label至相簿與 Download/PostPacker/$folderHint")
+                _toastEvent.emit("🎉 已下載第 ${index + 1} 個${label}至相簿與 Download/PostPacker/$folderHint")
             }.onFailure { err ->
                 _toastEvent.emit("❌ 下載失敗: ${err.message}")
             }

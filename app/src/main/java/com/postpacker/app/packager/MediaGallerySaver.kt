@@ -59,7 +59,7 @@ class MediaGallerySaver(private val context: Context) {
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val label = if (media.type == MediaType.VIDEO) "影片" else "圖片"
-            onProgress("正在下載第 ${index + 1} 個$label...")
+            onProgress("正在下載第 ${index + 1} 個${label}...")
             saveOneMediaInternal(post, media, index)
         } catch (e: Exception) {
             Result.failure(e)
