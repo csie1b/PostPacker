@@ -1,5 +1,8 @@
 package com.postpacker.app.extractor
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.postpacker.app.model.MediaType
 import com.postpacker.app.model.Platform
@@ -35,13 +38,41 @@ class InstagramExtractor(private val client: OkHttpClient) {
                 }
             }
 
+            // 2. Fetch direct post page & parse Instagram's embedded Polaris SSR JSON (<script type="application/json">)
+            // Works for public Reels, Carousels, and Single Posts without requiring login!
+            var directHtml = fetchHtml(cleanUrl, cookieHeader)
+            if (!directHtml.isNullOrBlank()) {
+                val polarisPost = extractFromPolarisJsonScripts(directHtml, postId, cleanUrl)
+                if (polarisPost != null && polarisPost.mediaList.isNotEmpty()) {
+                    if (!isReelOrVideo || polarisPost.mediaList.any { it.type == MediaType.VIDEO }) {
+                        return@withContext Result.success(polarisPost)
+                    }
+                }
+            }
+
+            // If logged-in cookie was expired or redirected, retry public page anonymously
+            if (!cookieHeader.isNullOrBlank()) {
+                val anonHtml = fetchHtml(cleanUrl, null)
+                if (!anonHtml.isNullOrBlank()) {
+                    val polarisPost = extractFromPolarisJsonScripts(anonHtml, postId, cleanUrl)
+                    if (polarisPost != null && polarisPost.mediaList.isNotEmpty()) {
+                        if (!isReelOrVideo || polarisPost.mediaList.any { it.type == MediaType.VIDEO }) {
+                            return@withContext Result.success(polarisPost)
+                        }
+                    }
+                    if (directHtml.isNullOrBlank()) {
+                        directHtml = anonHtml
+                    }
+                }
+            }
+
             var finalAuthor = "Instagram User"
             var finalCaption = ""
             var finalAvatar: String? = null
             var finalDate = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
             val finalMediaList = mutableListOf<PostMedia>()
 
-            // 2. Fetch Instagram embed endpoint
+            // 3. Fallback: Fetch Instagram embed endpoint
             // Instagram embed pages render server-side JSON with complete edge_sidecar_to_children (for carousel photos & videos)
             val embedUrl = if (isReelOrVideo) {
                 "https://www.instagram.com/reel/$postId/embed/captioned/"
@@ -65,8 +96,7 @@ class InstagramExtractor(private val client: OkHttpClient) {
                 if (!embedAvatar.isNullOrBlank()) finalAvatar = embedAvatar
             }
 
-            // 3. Fetch direct post page to enrich metadata or check OpenGraph tags
-            val directHtml = fetchHtml(cleanUrl, cookieHeader)
+            // 4. Fallback: Parse ld+json and OpenGraph tags from direct post page
             if (!directHtml.isNullOrBlank()) {
                 val doc = Jsoup.parse(directHtml)
 
@@ -189,108 +219,241 @@ class InstagramExtractor(private val client: OkHttpClient) {
         return try {
             val mediaId = shortcodeToMediaId(postId)
             val url = "https://www.instagram.com/api/v1/media/$mediaId/info/"
-            val request = Request.Builder()
+            val csrfToken = Regex("csrftoken=([^;]+)").find(cookieHeader)?.groupValues?.get(1)
+            val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", userAgent)
                 .header("X-IG-App-ID", "936619743392459")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Referer", originalUrl)
                 .header("Accept", "*/*")
                 .header("Cookie", cookieHeader)
-                .build()
+            if (!csrfToken.isNullOrBlank()) {
+                reqBuilder.header("X-CSRFToken", csrfToken)
+            }
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) return null
-            val body = response.body?.string() ?: return null
-            val json = JsonParser.parseString(body).asJsonObject
-            val items = json.getAsJsonArray("items")
-            if (items == null || items.size() == 0) return null
-            val item = items[0].asJsonObject
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body?.string() ?: return null
+                val json = JsonParser.parseString(body).asJsonObject
+                val items = json.optArray("items") ?: return null
+                if (items.size() == 0 || !items[0].isJsonObject) return null
+                parseMediaItemJson(items[0].asJsonObject, postId, originalUrl)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-            val userObj = item.getAsJsonObject("user")
-            val author = userObj?.get("username")?.asString ?: "Instagram User"
-            val avatarUrl = userObj?.get("profile_pic_url")?.asString
+    /**
+     * Parses Instagram's SSR Polaris JSON embedded inside <script type="application/json"> tags.
+     * Contains full video_versions (direct MP4 URLs), carousel_media, image_versions2, caption, and user info.
+     */
+    private fun extractFromPolarisJsonScripts(html: String, postId: String, originalUrl: String): PostData? {
+        return try {
+            val doc = Jsoup.parse(html)
+            val scripts = doc.select("script[type=application/json]")
+            for (script in scripts) {
+                val jsonText = script.data()
+                if (!jsonText.contains(postId)) continue
+                if (!jsonText.contains("video_versions") &&
+                    !jsonText.contains("carousel_media") &&
+                    !jsonText.contains("image_versions2")
+                ) continue
 
-            val captionObj = item.getAsJsonObject("caption")
-            val caption = captionObj?.get("text")?.asString ?: ""
+                val root = try {
+                    JsonParser.parseString(jsonText)
+                } catch (_: Exception) {
+                    continue
+                }
 
-            val mediaTypeInt = item.get("media_type")?.asInt ?: 1
-            val mediaList = mutableListOf<PostMedia>()
+                val targetItem = findMediaItemByShortcode(root, postId)
+                if (targetItem != null) {
+                    val parsed = parseMediaItemJson(targetItem, postId, originalUrl)
+                    if (parsed != null && parsed.mediaList.isNotEmpty()) {
+                        return parsed
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-            // 1. Carousel (media_type = 8)
-            if (mediaTypeInt == 8 && item.has("carousel_media")) {
-                val carMedia = item.getAsJsonArray("carousel_media")
-                carMedia.forEachIndexed { idx, element ->
-                    val cItem = element.asJsonObject
-                    val isVideo = cItem.get("media_type")?.asInt == 2
-                    val thumbUrl = cItem.getAsJsonObject("image_versions2")
-                        ?.getAsJsonArray("candidates")?.get(0)?.asJsonObject?.get("url")?.asString
+    private fun findMediaItemByShortcode(root: JsonElement, shortcode: String): JsonObject? {
+        val queue = ArrayDeque<JsonElement>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (current.isJsonObject) {
+                val obj = current.asJsonObject
+                val code = obj.optString("code")
+                if (code == shortcode &&
+                    (obj.optArray("video_versions") != null ||
+                        obj.optArray("carousel_media") != null ||
+                        obj.optObject("image_versions2") != null)
+                ) {
+                    return obj
+                }
+                for ((_, value) in obj.entrySet()) {
+                    if (value.isJsonObject || value.isJsonArray) {
+                        queue.add(value)
+                    }
+                }
+            } else if (current.isJsonArray) {
+                for (elem in current.asJsonArray) {
+                    if (elem.isJsonObject || elem.isJsonArray) {
+                        queue.add(elem)
+                    }
+                }
+            }
+        }
+        return null
+    }
 
-                    if (isVideo && cItem.has("video_versions")) {
-                        val videoUrl = cItem.getAsJsonArray("video_versions")?.get(0)?.asJsonObject?.get("url")?.asString
-                        if (!videoUrl.isNullOrBlank()) {
-                            mediaList.add(
-                                PostMedia(
-                                    url = videoUrl,
-                                    type = MediaType.VIDEO,
-                                    thumbnailUrl = thumbUrl,
-                                    suggestedFileName = "ig_video_${String.format(Locale.US, "%02d", idx + 1)}.mp4"
-                                )
-                            )
-                        }
-                    } else if (thumbUrl != null) {
+    private fun parseMediaItemJson(item: JsonObject, postId: String, originalUrl: String): PostData? {
+        val userObj = item.optObject("user")
+        val username = userObj?.optString("username")
+        val fullName = userObj?.optString("full_name")
+        val author = when {
+            !username.isNullOrBlank() -> username
+            !fullName.isNullOrBlank() -> fullName
+            else -> "Instagram User"
+        }
+        val avatarUrl = userObj?.optString("profile_pic_url")
+
+        val captionObj = item.optObject("caption")
+        val caption = captionObj?.optString("text") ?: ""
+
+        val takenAtSec = item.optLong("taken_at")
+        val publishedAt = if (takenAtSec != null && takenAtSec > 0L) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(takenAtSec * 1000L))
+        } else {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        }
+
+        val mediaTypeInt = item.optLong("media_type")?.toInt() ?: 1
+        val mediaList = mutableListOf<PostMedia>()
+
+        val carMedia = item.optArray("carousel_media")
+        val videoVersions = item.optArray("video_versions")
+
+        // 1. Carousel (media_type = 8 or carousel_media present)
+        if (carMedia != null && carMedia.size() > 0) {
+            carMedia.forEachIndexed { idx, element ->
+                if (!element.isJsonObject) return@forEachIndexed
+                val cItem = element.asJsonObject
+                val cVideos = cItem.optArray("video_versions")
+                val isVideo = cItem.optLong("media_type")?.toInt() == 2 || (cVideos != null && cVideos.size() > 0)
+                val thumbUrl = extractBestImageUrl(cItem)
+
+                if (isVideo && cVideos != null && cVideos.size() > 0) {
+                    val videoUrl = cVideos[0].takeIf { it.isJsonObject }?.asJsonObject?.optString("url")
+                    if (!videoUrl.isNullOrBlank()) {
                         mediaList.add(
                             PostMedia(
-                                url = thumbUrl,
-                                type = MediaType.IMAGE,
+                                url = videoUrl,
+                                type = MediaType.VIDEO,
                                 thumbnailUrl = thumbUrl,
-                                suggestedFileName = "ig_image_${String.format(Locale.US, "%02d", idx + 1)}.jpg"
+                                suggestedFileName = "ig_video_${String.format(Locale.US, "%02d", idx + 1)}.mp4"
                             )
                         )
                     }
-                }
-            } else if (mediaTypeInt == 2 && item.has("video_versions")) {
-                // 2. Video / Reel (media_type = 2)
-                val videoUrl = item.getAsJsonArray("video_versions")?.get(0)?.asJsonObject?.get("url")?.asString
-                val thumbUrl = item.getAsJsonObject("image_versions2")
-                    ?.getAsJsonArray("candidates")?.get(0)?.asJsonObject?.get("url")?.asString
-                if (!videoUrl.isNullOrBlank()) {
-                    mediaList.add(
-                        PostMedia(
-                            url = videoUrl,
-                            type = MediaType.VIDEO,
-                            thumbnailUrl = thumbUrl,
-                            suggestedFileName = "ig_video_01.mp4"
-                        )
-                    )
-                }
-            } else {
-                // 3. Single Image (media_type = 1)
-                val thumbUrl = item.getAsJsonObject("image_versions2")
-                    ?.getAsJsonArray("candidates")?.get(0)?.asJsonObject?.get("url")?.asString
-                if (!thumbUrl.isNullOrBlank()) {
+                } else if (!thumbUrl.isNullOrBlank()) {
                     mediaList.add(
                         PostMedia(
                             url = thumbUrl,
                             type = MediaType.IMAGE,
                             thumbnailUrl = thumbUrl,
-                            suggestedFileName = "ig_image_01.jpg"
+                            suggestedFileName = "ig_image_${String.format(Locale.US, "%02d", idx + 1)}.jpg"
                         )
                     )
                 }
             }
-
-            if (mediaList.isNotEmpty()) {
-                PostData(
-                    id = postId,
-                    platform = Platform.INSTAGRAM,
-                    originalUrl = originalUrl,
-                    author = author,
-                    authorAvatarUrl = avatarUrl,
-                    caption = caption,
-                    publishedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date()),
-                    mediaList = mediaList,
-                    hashtags = extractHashtags(caption)
+        } else if (videoVersions != null && videoVersions.size() > 0) {
+            // 2. Video / Reel (media_type = 2 or video_versions present)
+            val videoUrl = videoVersions[0].takeIf { it.isJsonObject }?.asJsonObject?.optString("url")
+            val thumbUrl = extractBestImageUrl(item)
+            if (!videoUrl.isNullOrBlank()) {
+                mediaList.add(
+                    PostMedia(
+                        url = videoUrl,
+                        type = MediaType.VIDEO,
+                        thumbnailUrl = thumbUrl,
+                        suggestedFileName = "ig_video_01.mp4"
+                    )
                 )
-            } else null
+            }
+        } else if (mediaTypeInt == 1 || item.optObject("image_versions2") != null) {
+            // 3. Single Image
+            val thumbUrl = extractBestImageUrl(item)
+            if (!thumbUrl.isNullOrBlank()) {
+                mediaList.add(
+                    PostMedia(
+                        url = thumbUrl,
+                        type = MediaType.IMAGE,
+                        thumbnailUrl = thumbUrl,
+                        suggestedFileName = "ig_image_01.jpg"
+                    )
+                )
+            }
+        }
+
+        return if (mediaList.isNotEmpty()) {
+            PostData(
+                id = postId,
+                platform = Platform.INSTAGRAM,
+                originalUrl = originalUrl,
+                author = author,
+                authorAvatarUrl = avatarUrl,
+                caption = caption,
+                publishedAt = publishedAt,
+                mediaList = mediaList,
+                hashtags = extractHashtags(caption)
+            )
+        } else null
+    }
+
+    private fun extractBestImageUrl(item: JsonObject): String? {
+        val candidates = item.optObject("image_versions2")?.optArray("candidates") ?: return null
+        if (candidates.size() == 0) return null
+        var bestUrl: String? = null
+        var bestArea = -1L
+        for (elem in candidates) {
+            if (!elem.isJsonObject) continue
+            val obj = elem.asJsonObject
+            val url = obj.optString("url") ?: continue
+            val w = obj.optLong("width") ?: 0L
+            val h = obj.optLong("height") ?: 0L
+            val area = w * h
+            if (bestUrl == null || area > bestArea) {
+                bestUrl = url
+                bestArea = area
+            }
+        }
+        return bestUrl
+    }
+
+    private fun JsonObject.optObject(key: String): JsonObject? {
+        val elem = this.get(key) ?: return null
+        return if (elem.isJsonObject) elem.asJsonObject else null
+    }
+
+    private fun JsonObject.optArray(key: String): JsonArray? {
+        val elem = this.get(key) ?: return null
+        return if (elem.isJsonArray) elem.asJsonArray else null
+    }
+
+    private fun JsonObject.optString(key: String): String? {
+        val elem = this.get(key) ?: return null
+        return if (elem.isJsonPrimitive) elem.asString else null
+    }
+
+    private fun JsonObject.optLong(key: String): Long? {
+        val elem = this.get(key) ?: return null
+        return try {
+            if (elem.isJsonPrimitive) elem.asLong else null
         } catch (_: Exception) {
             null
         }
